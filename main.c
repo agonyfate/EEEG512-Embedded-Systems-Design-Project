@@ -5,49 +5,136 @@
  *   uart     text output: USART2 TX on PA2 and the ULINK printf viewer (SWO)
  *   dht11    DHT11 driver, data pin PA3 (set in dht11.c)
  *   display  readings on the board's LCD (Keil GLCD driver)
- *   weather  hourly averages -> 12 x 2 model input (degC, %)
- *   model    the trained 1D-CNN in plain C (weights in model_weights.h)
+ *   model    model_weights.h: small dense network, runs from one reading
  *
- * Every 5 s: read the DHT11, update the LCD and LEDs, print one CSV line.
- * Every hour: store the hourly average. Once 12 hours are stored, run the
- * model every hour and show the forecast for the next 3 hours.
- * CSV columns:  ms, temp_x10, hum_x10, dht_err
+ * Every 5 s: read the DHT11, predict temperature and humidity 1 hour ahead
+ * from the current reading and the time of day, update the LCD and LEDs,
+ * print one CSV line. Predictions start with the first good reading.
+ *
+ * Time of day: software clock, starts at the build time (PC local time)
+ * when the board boots. Rebuild and flash right before a run, and keep
+ * the board powered. A power cycle resets the clock to the build time.
+ *
+ * CSV columns:  ms, temp_x10, hum_x10, dht_err, pred_temp_x10, pred_hum_x10
  *   253 = 25.3 degC, 670 = 67.0 %RH, dht_err 0 = OK (codes in dht11.h)
+ *   pred_* = forecast for 1 hour after this line.
  */
 #include <stdint.h>
 #include "board.h"
 #include "uart.h"
 #include "dht11.h"
 #include "display.h"
-#include "weather.h"
-#include "model.h"
+#include "model_weights.h"      /* include in this file only */
 
-#if MODEL_T != WIN_HOURS || MODEL_F != N_FEATURES
-#error "model_weights.h does not match weather.h (window length or feature count)"
+#if FC_NUM_INPUTS != 6 || FC_NUM_OUTPUTS != 2
+#error "model_weights.h is not the 6-input, 2-output forecast model"
 #endif
 
 #define SAMPLE_PERIOD_MS   5000u
-#define SAMPLES_PER_HOUR   ((AGGREGATE_SECONDS * 1000u) / SAMPLE_PERIOD_MS)
 
-#ifndef MODEL_PLACEHOLDER
-/* "Model: 3/12 h data" */
-static void show_window_status(uint32_t hours)
+/* ------------------------------------------------------------------
+ * Software time of day, set from the build time.
+ * To set a fixed start instead, assign tod_start_s (seconds since local
+ * midnight) and tod_start_doy (1..366) at the end of tod_init().
+ * ------------------------------------------------------------------ */
+static uint32_t tod_start_s;
+static uint32_t tod_elapsed_s;
+static int      tod_start_doy;
+
+static int digit2(const char *s)
 {
-    char b[21] = "Model: ";
-    int n = 7;
-    if (hours >= 10) b[n++] = (char)('0' + hours / 10);
-    b[n++] = (char)('0' + hours % 10);
-    const char *rest = "/12 h data";
-    while (*rest) b[n++] = *rest++;
+    return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
+static void tod_init(void)
+{
+    static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    static const int cum[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    const char *date = __DATE__;            /* "Dec 11 2026" */
+    const char *time = __TIME__;            /* "13:45:09"    */
+    int m = 0, i, day, year;
+
+    for (i = 0; i < 12; i++) {
+        if (date[0] == months[3 * i] && date[1] == months[3 * i + 1] &&
+            date[2] == months[3 * i + 2]) {
+            m = i;
+            break;
+        }
+    }
+    day  = ((date[4] == ' ') ? 0 : (date[4] - '0')) * 10 + (date[5] - '0');
+    year = (date[7] - '0') * 1000 + (date[8] - '0') * 100 +
+           (date[9] - '0') * 10 + (date[10] - '0');
+
+    tod_start_doy = cum[m] + day;
+    if (m > 1 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
+        tod_start_doy++;
+    }
+    tod_start_s = (uint32_t)digit2(&time[0]) * 3600u +
+                  (uint32_t)digit2(&time[3]) * 60u +
+                  (uint32_t)digit2(&time[6]);
+    tod_elapsed_s = 0;
+}
+
+static int tod_hour(void)
+{
+    return (int)(((tod_start_s + tod_elapsed_s) / 3600u) % 24u);
+}
+
+static int tod_doy(void)
+{
+    int doy = tod_start_doy + (int)((tod_start_s + tod_elapsed_s) / 86400u);
+    while (doy > 365) doy -= 365;
+    return doy;
+}
+
+/* ------------------------------------------------------------------
+ * Small formatting helpers (no printf)
+ * ------------------------------------------------------------------ */
+static int put_uint(char *b, int n, uint32_t v)
+{
+    char tmp[10];
+    int k = 0;
+    do {
+        tmp[k++] = (char)('0' + v % 10u);
+        v /= 10u;
+    } while (v != 0u && k < 10);
+    while (k > 0) b[n++] = tmp[--k];
+    return n;
+}
+
+static int put_x10(char *b, int n, int32_t v)
+{
+    if (v < 0) { b[n++] = '-'; v = -v; }
+    n = put_uint(b, n, (uint32_t)v / 10u);
+    b[n++] = '.';
+    b[n++] = (char)('0' + (uint32_t)v % 10u);
+    return n;
+}
+
+static int32_t to_x10(float x)
+{
+    return (int32_t)(x * 10.0f + ((x >= 0.0f) ? 0.5f : -0.5f));
+}
+
+/* Sensor value in x10 units -> whole number, as in training (DHT11 is integer) */
+static float whole(int16_t v_x10)
+{
+    int32_t v = v_x10;
+    return (float)((v >= 0) ? (v + 5) / 10 : (v - 5) / 10);
+}
+
+/* "Next 1h: 27.4C 63%" */
+static void show_forecast(int32_t t_x10, int32_t h_x10)
+{
+    char b[21] = "Next 1h: ";
+    int n = 9;
+    n = put_x10(b, n, t_x10);
+    b[n++] = 'C';
+    b[n++] = ' ';
+    n = put_uint(b, n, (uint32_t)((h_x10 + 5) / 10));
+    b[n++] = '%';
     b[n] = '\0';
     display_model(b);
-}
-#endif
-
-static void print_pct(float p)
-{
-    uart_print_int((int32_t)(p * 100.0f + 0.5f));
-    uart_putc('%');
 }
 
 int main(void)
@@ -58,34 +145,36 @@ int main(void)
     uart_init();
     dht_init();
     display_init();
+    tod_init();
 
     uart_print("\r\n# Weather station boot (DHT11 on PA3)\r\n");
+    uart_print("# clock start: hour ");
+    uart_print_int((int32_t)tod_hour());
+    uart_print(", day of year ");
+    uart_print_int((int32_t)tod_doy());
+    uart_print("\r\n");
 
     /* Check the C network against Keras's outputs for the stored test
-     * windows, and time it. Error is printed in millionths. */
+     * inputs, and time it. Error is printed in millionths. */
     uint32_t t0 = micros();
-    float err_m = model_selftest();
-    uint32_t t_us = (micros() - t0) / MODEL_N_TESTS;
+    float err_m = fc_self_test();
+    uint32_t t_us = (micros() - t0) / FC_NUM_TESTS;
     uart_print("# model self-test: max error ");
     uart_print_int((int32_t)(err_m * 1000000.0f));
     uart_print("e-6, ");
     uart_print_int((int32_t)t_us);
     uart_print(" us per prediction\r\n");
-#ifdef MODEL_PLACEHOLDER
-    uart_print("# WARNING: model_weights.h is the placeholder, not the trained model\r\n");
-    display_model("Model: placeholder");
-#else
-    show_window_status(0);
-#endif
+    display_model("Model: ready");
 
     delay_ms(1500);                     /* DHT11 needs ~1 s after power-up */
-    uart_print("ms,temp_x10,hum_x10,dht_err\r\n");
+    uart_print("ms,temp_x10,hum_x10,dht_err,pred_temp_x10,pred_hum_x10\r\n");
 
     DisplayData d = {0};
     uint32_t next = micros();
     uint32_t ms = 0;
     int heart = 0;
-    uint32_t n_this_hour = 0;
+    int32_t pred_t_x10 = 0;
+    int32_t pred_h_x10 = 0;
 
     while (1) {
         /* Wait for the next 5 s slot. Signed difference handles wrap-around. */
@@ -101,13 +190,20 @@ int main(void)
         }
 
         if (err == DHT_OK) {
+            float p[FC_NUM_OUTPUTS];
+
             d.temp_x10 = t;
             d.hum_x10  = h;
             if (!d.valid || t < d.tmin_x10) d.tmin_x10 = t;
             if (!d.valid || t > d.tmax_x10) d.tmax_x10 = t;
             d.valid = 1;
             d.good++;
-            weather_add(t, h);
+
+            /* Forecast 1 hour ahead from this reading and the time of day */
+            fc_predict(whole(t), whole(h), tod_hour(), tod_doy(), p);
+            pred_t_x10 = to_x10(p[0]);
+            pred_h_x10 = to_x10(p[1]);
+            show_forecast(pred_t_x10, pred_h_x10);
         } else {
             d.bad++;
         }
@@ -124,46 +220,12 @@ int main(void)
         uart_print_int((int32_t)ms);  uart_putc(',');
         uart_print_int(d.temp_x10);   uart_putc(',');
         uart_print_int(d.hum_x10);    uart_putc(',');
-        uart_print_int(err);
+        uart_print_int(err);          uart_putc(',');
+        uart_print_int(pred_t_x10);   uart_putc(',');
+        uart_print_int(pred_h_x10);
         uart_print("\r\n");
 
         ms += SAMPLE_PERIOD_MS;
-
-        /* --- End of the hour --- */
-        if (++n_this_hour >= SAMPLES_PER_HOUR) {
-            n_this_hour = 0;
-            HourSample hs = weather_close_hour();
-            uart_print("# hour avg: ");
-            uart_print_int(hs.temp_x10);  uart_putc(',');
-            uart_print_int(hs.hum_x10);
-            uart_print("  window ");
-            uart_print_int((int32_t)weather_hours());
-            uart_print("/12\r\n");
-
-            float in[WIN_HOURS][N_FEATURES];
-            if (weather_model_input(in)) {
-                model_scale(in);                    /* training mean / std */
-                float p[D2_N];
-                int c = model_predict(in, p);
-                uart_print("# next 3 h: ");
-                uart_print(model_class_name(c));
-                uart_print("  (stable ");   print_pct(p[CLASS_STABLE]);
-                uart_print(", rain ");      print_pct(p[CLASS_RAIN]);
-                uart_print(", clearing ");  print_pct(p[CLASS_CLEARING]);
-                uart_print(")\r\n");
-#ifndef MODEL_PLACEHOLDER
-                char b[21] = "Next 3h: ";
-                const char *name = model_class_name(c);
-                int k = 9;
-                while (*name && k < 20) b[k++] = *name++;
-                b[k] = '\0';
-                display_model(b);
-#endif
-            } else {
-#ifndef MODEL_PLACEHOLDER
-                show_window_status(weather_hours());
-#endif
-            }
-        }
+        tod_elapsed_s += SAMPLE_PERIOD_MS / 1000u;
     }
 }
